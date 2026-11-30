@@ -10,7 +10,7 @@ Environment="PATH=/home/aditya.developer/prudential/venv/bin:/usr/bin:/bin"
 Environment="TZ=Asia/Hong_Kong"
 Environment="OMP_NUM_THREADS=2"
 Environment="OPENBLAS_NUM_THREADS=2"
-ExecStart=/home/aditya.developer/prudential/venv/bin/gunicorn --workers 1 --threads 4 --bind 127.0.0.1:5001 --timeout 600 --access-logfile - --error-logfile - app_with_db:app
+ExecStart=/home/aditya.developer/prudential/venv/bin/gunicorn --workers 2 --threads 4 --bind 127.0.0.1:5001 --timeout 600 --access-logfile - --error-logfile - app_with_db:app
 Restart=on-failure
 RestartSec=5
 UMask=0077
