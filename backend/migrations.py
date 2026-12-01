@@ -10,7 +10,7 @@ import sqlite3
 from sqlalchemy.schema import CreateTable
 from database import db, Certificate, GenerationJob
 
-VERSION = 3
+VERSION = 4
 
 
 def upgrade():
@@ -63,6 +63,12 @@ def upgrade():
                     if 'composed_poster_filename' not in columns:
                         connection.exec_driver_sql('ALTER TABLE generation_jobs ADD COLUMN composed_poster_filename VARCHAR(255)')
                     connection.exec_driver_sql('INSERT INTO schema_migrations VALUES (?, ?)', (3, datetime.now().isoformat()))
+                layers_done = connection.exec_driver_sql('SELECT version FROM schema_migrations WHERE version=4').first()
+                if not layers_done:
+                    columns = {r[1] for r in connection.exec_driver_sql('PRAGMA table_info(generation_jobs)')}
+                    if 'composed_layers_rect' not in columns:
+                        connection.exec_driver_sql('ALTER TABLE generation_jobs ADD COLUMN composed_layers_rect TEXT')
+                    connection.exec_driver_sql('INSERT INTO schema_migrations VALUES (?, ?)', (4, datetime.now().isoformat()))
         finally:
             connection.exec_driver_sql('PRAGMA foreign_keys=ON')
             connection.commit()

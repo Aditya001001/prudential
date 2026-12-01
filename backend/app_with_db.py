@@ -1,4 +1,5 @@
 from flask import Flask, request, jsonify, send_file, send_from_directory, session, abort
+import json
 import os
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pathlib import Path
@@ -853,6 +854,7 @@ def user_upload_photo():
 
     photo_path = None
     poster_filename = None
+    layer_paths_saved = []
     job = None
     try:
         image = validated_photo(upload)
@@ -891,12 +893,51 @@ def user_upload_photo():
             except Exception:
                 app.logger.warning('Discarding invalid client-composed poster; falling back to server rendering.')
 
+        # Optional browser-built editor layers, matching the composed poster.
+        # When present and well-formed, the worker persists them as editable
+        # layers so this fast path keeps the post-generation portrait editor
+        # available, instead of only producing a flattened, non-editable
+        # certificate. Any problem here is non-fatal: the certificate is
+        # still generated normally, just without later repositioning.
+        layers_rect = None
+        if poster_filename:
+            try:
+                rect = json.loads(request.form.get('composed_portrait_rect', ''))
+                if (
+                    isinstance(rect, dict) and set(rect) == {'x', 'y', 'width', 'height'}
+                    and all(isinstance(rect[key], (int, float)) and not isinstance(rect[key], bool) for key in rect)
+                ):
+                    background_upload = request.files.get('composed_layer_background')
+                    portrait_upload = request.files.get('composed_layer_portrait')
+                    foreground_upload = request.files.get('composed_layer_foreground')
+                    if background_upload and portrait_upload and foreground_upload:
+                        background_image = validated_image(background_upload)
+                        foreground_image = validated_image(foreground_upload)
+                        portrait_image = validated_image(portrait_upload)
+                        if (
+                            (background_image.width, background_image.height) == (REFERENCE_WIDTH, REFERENCE_HEIGHT)
+                            and (foreground_image.width, foreground_image.height) == (REFERENCE_WIDTH, REFERENCE_HEIGHT)
+                        ):
+                            names = {'background': background_image, 'portrait': portrait_image, 'foreground': foreground_image}
+                            for name, layer_image in names.items():
+                                layer_path = safe_path(USER_PHOTOS_FOLDER, f'{identifier}_layer_{name}.png')
+                                atomic_image_save(layer_image.convert('RGBA'), layer_path)
+                                layer_paths_saved.append(layer_path)
+                            layers_rect = {key: round(float(rect[key])) for key in ('x', 'y', 'width', 'height')}
+            except Exception:
+                app.logger.warning('Discarding invalid client-composed editor layers; certificate will not be editable.')
+                for layer_path in layer_paths_saved:
+                    layer_path.unlink(missing_ok=True)
+                layer_paths_saved = []
+                layers_rect = None
+
         job = GenerationJob(
             id=identifier, owner=owner, status='queued', agent_id=agent.id,
             client_code_snapshot=agent.client_code, agent_name_snapshot=agent.agent_name,
             tier_snapshot=agent.mdrt_tier, badges_snapshot=','.join(agent.get_badges()),
             photo_filename=photo_path.name, photo_size=photo_path.stat().st_size,
             composed_poster_filename=poster_filename,
+            composed_layers_rect=layers_rect,
         )
         db.session.add(job)
         db.session.commit()
@@ -906,6 +947,8 @@ def user_upload_photo():
             photo_path.unlink(missing_ok=True)
         if poster_filename:
             safe_path(USER_PHOTOS_FOLDER, poster_filename).unlink(missing_ok=True)
+        for layer_path in layer_paths_saved:
+            layer_path.unlink(missing_ok=True)
         raise
 
     try:
@@ -1015,22 +1058,48 @@ def process_generation_job(generation_id):
             # The browser already rendered the final pixels (background,
             # portrait, badges, name tag, 3D name text), and the cheap
             # server-side check above confirmed the tier/badge/name-tag
-            # artwork matches this agent's record. Store them directly;
-            # there is no per-layer editor state for this fast path, so the
-            # certificate is not later repositionable, same as any other
-            # fallback-free render.
+            # artwork matches this agent's record. Store them directly.
             filename = f'{uuid4().hex}.png'
             cert_path = str(Path(USER_OUTPUTS_FOLDER) / filename)
             with Image.open(poster_path) as source:
                 atomic_image_save(source.convert('RGBA'), cert_path)
             metadata = {'renderer_version': 6, 'client_composed': True, 'output_size': [REFERENCE_WIDTH, REFERENCE_HEIGHT]}
             poster_path.unlink(missing_ok=True)
+
+            # The browser may also have supplied matching editor layers
+            # (background/portrait/foreground + placement rectangle). When
+            # present, persist them the same way the full server render does,
+            # so the post-generation portrait editor still works for this
+            # fast path. Any problem here just leaves the certificate
+            # non-editable, same as before this feature existed.
+            layer_names = {
+                'background': safe_path(USER_PHOTOS_FOLDER, f'{job.id}_layer_background.png'),
+                'portrait': safe_path(USER_PHOTOS_FOLDER, f'{job.id}_layer_portrait.png'),
+                'foreground': safe_path(USER_PHOTOS_FOLDER, f'{job.id}_layer_foreground.png'),
+            }
+            if job.composed_layers_rect and all(path.is_file() for path in layer_names.values()):
+                try:
+                    with Image.open(layer_names['background']) as background_layer, \
+                         Image.open(layer_names['portrait']) as portrait_layer, \
+                         Image.open(layer_names['foreground']) as foreground_layer:
+                        metadata['editor'] = create_layers(
+                            USER_OUTPUTS_FOLDER,
+                            background_layer.convert('RGBA'), portrait_layer.convert('RGBA'), foreground_layer.convert('RGBA'),
+                            job.composed_layers_rect,
+                        )
+                except Exception:
+                    app.logger.warning('Discarding invalid client-composed editor layers for job %s; certificate will not be editable.', job.id)
+                    metadata.pop('editor', None)
+            for path in layer_names.values():
+                path.unlink(missing_ok=True)
         else:
             if poster_path and poster_path.is_file():
                 # Validation mismatch: do not trust the client's pixels.
                 # Fall back to the authoritative full server-side render.
                 app.logger.warning('Composed poster failed validation for job %s; falling back to server rendering.', job.id)
                 poster_path.unlink(missing_ok=True)
+            for name in ('background', 'portrait', 'foreground'):
+                safe_path(USER_PHOTOS_FOLDER, f'{job.id}_layer_{name}.png').unlink(missing_ok=True)
             filename, cert_path, metadata = generate_certificate_for_agent(agent, str(photo_path))
         output_path = safe_path(USER_OUTPUTS_FOLDER, filename)
         certificate = Certificate(
@@ -1058,6 +1127,8 @@ def process_generation_job(generation_id):
             output_path.unlink(missing_ok=True)
         if photo_path:
             photo_path.unlink(missing_ok=True)
+        for name in ('background', 'portrait', 'foreground'):
+            safe_path(USER_PHOTOS_FOLDER, f'{generation_id}_layer_{name}.png').unlink(missing_ok=True)
         app.logger.exception('Certificate generation job %s failed', generation_id)
         failure = db.session.get(GenerationJob, generation_id)
         if failure:

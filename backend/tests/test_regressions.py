@@ -1,5 +1,6 @@
 """Regression coverage runs against an in-memory DB and disposable files only."""
 import io
+import json
 import os
 import sys
 import tempfile
@@ -158,6 +159,48 @@ class Regressions(unittest.TestCase):
                                   json={'revision': 0, 'transform': {'scale': 1, 'offset_x': 0, 'offset_y': 0}},
                                   headers={'X-CSRF-Token': token})
         self.assertEqual(adjust.status_code, 409)
+
+    def test_valid_composed_poster_with_layers_is_editable(self):
+        self.place_asset('background', 'MDRT', (10, 20, 30, 255))
+        reference, _ = web.build_validation_reference('MDRT', [])
+        poster = reference.resize((web.REFERENCE_WIDTH, web.REFERENCE_HEIGHT)).convert('RGBA')
+        poster_bytes = io.BytesIO()
+        poster.save(poster_bytes, 'PNG')
+        poster_bytes.seek(0)
+
+        def layer_bytes(color):
+            stream = io.BytesIO()
+            Image.new('RGBA', (web.REFERENCE_WIDTH, web.REFERENCE_HEIGHT), color).save(stream, 'PNG')
+            stream.seek(0)
+            return stream
+
+        rect = json.dumps({'x': 100, 'y': 200, 'width': 300, 'height': 400})
+        token = self.bootstrap()
+        with patch.object(web, 'enqueue_generation', return_value=SimpleNamespace(id='rq-layers')):
+            response = self.client.post('/api/user/upload-photo', data={
+                'client_code': '00001', 'photo': (png(), 'portrait.png'),
+                'composed_poster': (poster_bytes, 'composed-poster.png'),
+                'composed_layer_background': (layer_bytes((1, 2, 3, 255)), 'layer-background.png'),
+                'composed_layer_portrait': (layer_bytes((4, 5, 6, 255)), 'layer-portrait.png'),
+                'composed_layer_foreground': (layer_bytes((7, 8, 9, 255)), 'layer-foreground.png'),
+                'composed_portrait_rect': rect,
+            }, headers={'X-CSRF-Token': token})
+        self.assertEqual(response.status_code, 202)
+        job_id = response.json['job']['id']
+        self.assertEqual(db.session.get(GenerationJob, job_id).composed_layers_rect,
+                         {'x': 100, 'y': 200, 'width': 300, 'height': 400})
+        result = web.process_generation_job(job_id)
+        self.assertEqual(result['status'], 'completed')
+        certificate = Certificate.query.one()
+        self.assertEqual(certificate.render_metadata.get('client_composed'), True)
+        self.assertIn('editor', certificate.render_metadata)
+        status = self.client.get(f'/api/user/generation-jobs/{job_id}')
+        self.assertTrue(status.json['job']['certificate']['editable'])
+        # Repositioning must actually work using the saved layers.
+        adjust = self.client.post(f'/api/user/certificates/{certificate.id}/adjust',
+                                  json={'revision': 0, 'transform': {'scale': 1, 'offset_x': 0, 'offset_y': 0}},
+                                  headers={'X-CSRF-Token': token})
+        self.assertEqual(adjust.status_code, 200)
 
     def test_tampered_composed_poster_falls_back_to_server_render_and_is_editable(self):
         self.place_asset('background', 'MDRT', (10, 20, 30, 255))

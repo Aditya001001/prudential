@@ -216,6 +216,13 @@ class GenerationJob(db.Model):
     # valid, the worker uses it directly instead of re-running the full PIL
     # compositing pipeline, cutting server load under concurrent traffic.
     composed_poster_filename = db.Column(db.String(255), nullable=True)
+    # Optional browser-built editor layers (background/portrait/foreground,
+    # named `<job id>_layer_<name>.png` in the photos folder) plus the
+    # portrait placement rectangle, in the same shape portrait_editor.py
+    # uses server-side. When present alongside a valid composed poster, the
+    # worker persists them as editable layers so the post-generation
+    # "adjust portrait" editor still works for this fast path.
+    composed_layers_rect = db.Column(db.JSON, nullable=True)
     rq_job_id = db.Column(db.String(64), unique=True, nullable=True)
     certificate_id = db.Column(db.Integer, db.ForeignKey('certificates.id', ondelete='SET NULL'), nullable=True)
     error = db.Column(db.String(500), nullable=True)

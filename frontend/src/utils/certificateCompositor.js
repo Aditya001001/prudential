@@ -253,11 +253,21 @@ export async function loadFont(url, family) {
 // (mirroring generate_certificate_for_agent's bottom-centered scale-to-fit)
 // followed by compositeOverlays() for badges/name-tag/name text. Returns a
 // canvas sized to config.output_size, ready to encode and upload.
+//
+// Also returns `layers` (background/portrait/foreground canvases) and the
+// portrait `rectangle` ({x, y, width, height}), in the exact shape the
+// backend's portrait_editor.create_layers()/compose() expect. This lets the
+// server persist them as editable layers (same as the full server-render
+// path) without redoing any of this compositing work, so the post-generation
+// "adjust portrait" editor keeps working for client-composed certificates.
 export async function composeFullCertificate(config, backgroundImage, portraitImage, imageUrlBase) {
   const [canvasWidth, canvasHeight] = config.output_size;
   const canvas = makeCanvas(canvasWidth, canvasHeight);
   const ctx = canvas.getContext('2d');
   ctx.drawImage(backgroundImage, 0, 0, canvasWidth, canvasHeight);
+
+  const backgroundLayer = makeCanvas(canvasWidth, canvasHeight);
+  backgroundLayer.getContext('2d').drawImage(backgroundImage, 0, 0, canvasWidth, canvasHeight);
 
   const trimmed = trimAlphaBBox(portraitImage);
   if (!trimmed) throw new Error('No subject detected in the photo.');
@@ -271,8 +281,15 @@ export async function composeFullCertificate(config, backgroundImage, portraitIm
   const pasteY = canvasHeight - newHeight;
   ctx.drawImage(trimmed.canvas, 0, 0, trimmed.width, trimmed.height, pasteX, pasteY, newWidth, newHeight);
 
-  await compositeOverlays(ctx, canvasWidth, canvasHeight, config, imageUrlBase);
-  return canvas;
+  const foregroundLayer = makeCanvas(canvasWidth, canvasHeight);
+  await compositeOverlays(foregroundLayer.getContext('2d'), canvasWidth, canvasHeight, config, imageUrlBase);
+  ctx.drawImage(foregroundLayer, 0, 0);
+
+  return {
+    canvas,
+    layers: { background: backgroundLayer, portrait: trimmed.canvas, foreground: foregroundLayer },
+    rectangle: { x: pasteX, y: pasteY, width: newWidth, height: newHeight },
+  };
 }
 
 export function loadImage(url) {

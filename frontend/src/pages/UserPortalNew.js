@@ -215,6 +215,12 @@ async function removeBackgroundInBrowser(image, width, height) {
 // the server can skip its own PIL rendering for this request. Any failure
 // here (missing config, font, canvas support, name too long, ...) simply
 // means no `composed_poster` is attached, and the server renders normally.
+//
+// Also returns the individual background/portrait/foreground layer blobs and
+// the portrait placement rectangle, in the same shape the server's
+// portrait_editor.create_layers() expects, so the server can persist them as
+// an editable layer set instead of only the flattened poster. This keeps the
+// post-generation "adjust portrait" editor available for this fast path too.
 async function buildComposedPoster(clientCode, photoFile) {
   const { loadImage, loadFont, composeFullCertificate } = await import('../utils/certificateCompositor');
   const { data: config } = await axios.get(`${API_URL}/user/render-config/${encodeURIComponent(clientCode)}`);
@@ -234,8 +240,11 @@ async function buildComposedPoster(clientCode, photoFile) {
       loadImage(`${imageUrlBase}${config.assets.background}`),
       loadImage(portraitUrl),
     ]);
-    const canvas = await composeFullCertificate(config, backgroundImage, portraitImage, imageUrlBase);
-    return await pngCanvasBlob(canvas);
+    const { canvas, layers, rectangle } = await composeFullCertificate(config, backgroundImage, portraitImage, imageUrlBase);
+    const [posterBlob, backgroundBlob, portraitBlob, foregroundBlob] = await Promise.all([
+      pngCanvasBlob(canvas), pngCanvasBlob(layers.background), pngCanvasBlob(layers.portrait), pngCanvasBlob(layers.foreground),
+    ]);
+    return { posterBlob, backgroundBlob, portraitBlob, foregroundBlob, rectangle };
   } finally {
     URL.revokeObjectURL(portraitUrl);
   }
@@ -744,8 +753,13 @@ function UserPortalNew() {
     // support, so this is skipped there exactly like background removal.
     if (backgroundRemoved && process.env.NODE_ENV !== 'test') {
       try {
-        const posterBlob = await buildComposedPoster(clientCode.trim(), fileToUpload);
+        const { posterBlob, backgroundBlob, portraitBlob, foregroundBlob, rectangle } =
+          await buildComposedPoster(clientCode.trim(), fileToUpload);
         formData.append('composed_poster', posterBlob, 'composed-poster.png');
+        formData.append('composed_layer_background', backgroundBlob, 'layer-background.png');
+        formData.append('composed_layer_portrait', portraitBlob, 'layer-portrait.png');
+        formData.append('composed_layer_foreground', foregroundBlob, 'layer-foreground.png');
+        formData.append('composed_portrait_rect', JSON.stringify(rectangle));
       } catch (compositeError) {
         // No composed_poster attached; the server renders the certificate
         // from scratch as it always has. Logged (not surfaced to the
