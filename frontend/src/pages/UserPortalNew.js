@@ -222,7 +222,12 @@ async function buildComposedPoster(clientCode, photoFile) {
   const imageUrlBase = `${API_URL}/`;
   if (!config.assets.background) throw new Error('Background asset unavailable.');
 
-  await loadFont(config.font.url, config.font.family);
+  // config.font.url is a root-relative frontend static asset path (served from
+  // frontend/public/fonts/, not an API route), so it must be prefixed with
+  // PUBLIC_URL when the app is deployed under a subpath (e.g. /prudential/),
+  // the same way bgremoval's publicPath and the logo image are handled.
+  const fontUrl = `${process.env.PUBLIC_URL || ''}${config.font.url}`;
+  await loadFont(fontUrl, config.font.family);
   const portraitUrl = URL.createObjectURL(photoFile);
   try {
     const [backgroundImage, portraitImage] = await Promise.all([
