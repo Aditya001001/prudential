@@ -366,7 +366,7 @@ class Regressions(unittest.TestCase):
 
     def test_unavailable_queue_removes_stored_photo_and_job(self):
         token=self.bootstrap()
-        with self.assertLogs(web.app.logger, level='ERROR'), patch.object(web, 'enqueue_generation', side_effect=OSError('redis down')):
+        with self.assertLogs(web.app.logger, level='ERROR'), patch.object(web, 'enqueue_generation', side_effect=OSError('queue unavailable')):
             response=self.client.post('/api/user/upload-photo',data={'client_code':'00001','photo':(png(),'portrait.png')},headers={'X-CSRF-Token':token})
         self.assertEqual(response.status_code,503)
         self.assertEqual(GenerationJob.query.count(),0)

@@ -1,4 +1,6 @@
-"""RQ task entry point. Imports the Flask app only inside the worker process."""
+"""Generation task entry point, run on the in-process background queue's
+worker thread. Imports the Flask app lazily so this module has no import-time
+dependency on app_with_db (avoids circular imports)."""
 
 
 def run_generation_job(generation_id):

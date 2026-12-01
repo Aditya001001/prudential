@@ -8,6 +8,7 @@ from werkzeug.exceptions import HTTPException, BadRequest
 from werkzeug.utils import secure_filename
 from datetime import datetime
 from copy import deepcopy
+from sqlalchemy import update
 from config import configure, BASE_DIR
 from security import install_security, require_certificate_access
 from storage import (
@@ -15,6 +16,7 @@ from storage import (
     atomic_photo_save, fingerprint, staged_delete,
 )
 from nametag_layout import fit_nametag
+import generation_queue
 from generation_queue import enqueue_generation
 
 from portrait_editor import (
@@ -41,6 +43,7 @@ if not app.config['SECRET_KEY'] or len(app.config['SECRET_KEY']) < 32 or app.con
     raise RuntimeError('SECRET_KEY is required. See backend/.env.example.')
 db.init_app(app)
 install_security(app)
+generation_queue.init_app(app)
 
 ADMIN_ASSETS_FOLDER = str(BASE_DIR / 'admin_assets')
 USER_UPLOADS_FOLDER = str(BASE_DIR / 'user_uploads')
@@ -939,9 +942,9 @@ def generation_job_payload(job):
         'finished_at': job.finished_at.isoformat() if job.finished_at else None,
     }
     if job.status == 'queued':
-        # With one RQ worker, jobs in progress and earlier queued records are
-        # ahead of this request.  The queue is bounded, so this small query is
-        # also bounded.
+        # With one generation worker thread per process, jobs in progress and
+        # earlier queued records are ahead of this request.  The queue is
+        # bounded, so this small query is also bounded.
         processing = GenerationJob.query.filter_by(status='processing').count()
         ahead = GenerationJob.query.filter(
             GenerationJob.status == 'queued',
@@ -975,17 +978,28 @@ def user_generation_job_status(job_id):
 
 
 def process_generation_job(generation_id):
-    """Run by the dedicated RQ worker; it never depends on request state."""
+    """Run on the generation worker thread; it never depends on request state.
+
+    Claims the job with an atomic conditional UPDATE rather than a plain
+    read-then-write, because more than one app process (e.g. gunicorn's
+    --workers) can resume the same leftover "queued" row after a restart;
+    only one of them may ever win the claim and actually process it.
+    """
     photo_path = None
     output_path = None
     metadata = None
     try:
-        job = db.session.get(GenerationJob, generation_id)
-        if not job or job.status != 'queued':
-            return {'id': generation_id, 'status': 'skipped'}
-        job.status = 'processing'
-        job.started_at = datetime.now()
+        claim = db.session.execute(
+            update(GenerationJob)
+            .where(GenerationJob.id == generation_id, GenerationJob.status == 'queued')
+            .values(status='processing', started_at=datetime.now())
+        )
         db.session.commit()
+        if claim.rowcount == 0:
+            return {'id': generation_id, 'status': 'skipped'}
+        job = db.session.get(GenerationJob, generation_id)
+        if not job:
+            return {'id': generation_id, 'status': 'skipped'}
 
         photo_path = safe_path(USER_PHOTOS_FOLDER, job.photo_filename)
         if not photo_path.is_file():
